@@ -1,50 +1,98 @@
 name: Park-Daten
 
 on:
-  schedule:
-    - cron: '*/5 5-21 * * *'
   workflow_dispatch:
+    inputs:
+      von:
+        description: "Nummer des Vorgänger-Laufs (setzt die Kette selbst, leer lassen)"
+        type: string
+        default: ""
   push:
     branches: [main]
+  schedule:
+    - cron: '7,37 4-20 * * *'
 
 permissions:
   contents: write
-
-concurrency:
-  group: park
-  cancel-in-progress: false
+  actions: write
 
 jobs:
-  holen:
+  kette:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 345
     steps:
-      - name: Daten holen
-        run: |
-          set -euo pipefail
-          B=https://api.themeparks.wiki/v1/entity/639738d3-9574-4f60-ab5b-4c392901320b
-          curl -fsS --retry 3 --retry-delay 8 --max-time 30 "$B/schedule" -o s.json
-          curl -fsS --retry 3 --retry-delay 8 --max-time 30 "$B/live" -o l.json
-          jq -c -n --slurpfile s s.json --slurpfile l l.json '{
-            at: (now | todate),
-            quelle: "themeparks.wiki",
-            schedule: [$s[0].schedule[] | {date, type, openingTime, closingTime}],
-            liveData: [$l[0].liveData[] | select(.entityType == "ATTRACTION")
-              | {name, entityType, status, queue: {STANDBY: {waitTime: (.queue.STANDBY.waitTime // null)}}, lastUpdated}]
-          }' > park.json
-          test "$(jq '.schedule | length' park.json)" -gt 0
-          test "$(jq '.liveData | length' park.json)" -gt 0
-
-      - name: Datei ablegen
+      - name: Daten holen, solange der Park offen ist
         env:
-          TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          VON: ${{ inputs.von }}
         run: |
-          set -euo pipefail
-          mkdir out && cp park.json out/ && cd out
-          git init -q -b data
-          git config user.name "park-bot"
-          git config user.email "park-bot@users.noreply.github.com"
-          git add park.json
-          git commit -q -m "Park-Daten $(date -u +%FT%TZ)"
-          git push -q -f "https://x-access-token:${TOKEN}@github.com/${REPO}.git" data
+          set -uo pipefail
+          B=https://api.themeparks.wiki/v1/entity/639738d3-9574-4f60-ab5b-4c392901320b
+          MAXLAUF=18900   # nach 5 h 15 min übernimmt der Nachfolger (GitHub beendet Läufe nach 6 h)
+          TAKT=300        # alle 5 Minuten neue Daten
+          VORLAUF=4500    # Kette beginnt 75 min vor Parköffnung
+          NACHLAUF=1200   # und endet 20 min nach Parkschluss
+          jetzt() { date +%s; }
+          heute() { TZ=Europe/Berlin date +%F; }
+          uhr()   { TZ=Europe/Berlin date +%H:%M:%S; }
+          warte() { sleep "$1"; }
+          ablegen() {
+            rm -rf out && mkdir out && cp park.neu out/park.json && ( cd out \
+              && git init -q -b data && git config user.name "park-bot" && git config user.email "park-bot@users.noreply.github.com" \
+              && git add park.json && git commit -q -m "Park-Daten $(date -u +%FT%TZ)" \
+              && git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" data )
+          }
+          holen() {
+            curl -fsS --retry 2 --retry-delay 5 --max-time 30 "$B/schedule" -o s.neu || return 1
+            curl -fsS --retry 2 --retry-delay 5 --max-time 30 "$B/live" -o l.neu || return 1
+            jq -c -n --slurpfile s s.neu --slurpfile l l.neu '{
+              at: (now | todate),
+              quelle: "themeparks.wiki",
+              schedule: [$s[0].schedule[] | {date, type, openingTime, closingTime}],
+              liveData: [$l[0].liveData[] | select(.entityType == "ATTRACTION")
+                | {name, entityType, status, queue: {STANDBY: {waitTime: (.queue.STANDBY.waitTime // null)}}, lastUpdated}]
+            }' > park.neu || return 1
+            [ "$(jq '.schedule | length' park.neu)" -gt 0 ] && [ "$(jq '.liveData | length' park.neu)" -gt 0 ] || return 1
+            cp s.neu s.json
+            ablegen || return 1
+            echo "$(uhr) abgelegt"
+          }
+          fenster() {   # AUF und ZU aus den Öffnungszeiten von heute; Fehler = heute geschlossen
+            local d o c
+            d=$(heute)
+            o=$(jq -r --arg d "$d" '[.schedule[] | select(.date == $d and .type == "OPERATING")][0].openingTime // empty' s.json 2>/dev/null)
+            c=$(jq -r --arg d "$d" '[.schedule[] | select(.date == $d and .type == "OPERATING")][0].closingTime // empty' s.json 2>/dev/null)
+            [ -n "$o" ] && [ -n "$c" ] || return 1
+            AUF=$(( $(date -d "$o" +%s) - VORLAUF )); ZU=$(( $(date -d "$c" +%s) + NACHLAUF ))
+          }
+          # --- Ablauf ---
+          START=$(jetzt)
+          # Läuft schon eine Kette? Dann ist nichts zu tun (der Vorgänger, der uns gestartet hat, zählt nicht).
+          ANDERE=$(gh run list -R "$REPO" --workflow park.yml --limit 30 --json databaseId,status 2>/dev/null \
+            | jq --arg ich "$RUN_ID" --arg von "${VON:-}" '[.[] | select((.status == "in_progress" or .status == "queued") and (.databaseId | tostring) != $ich and (.databaseId | tostring) != $von)] | length' 2>/dev/null || echo 0)
+          if [ "${ANDERE:-0}" -gt 0 ]; then echo "Kette läuft schon, nichts zu tun"; exit 0; fi
+
+          holen || echo "$(uhr) erster Abruf fehlgeschlagen"
+          if ! fenster; then echo "Heute keine Öffnungszeiten, Ende. Der Zeitplan versucht es später wieder."; exit 0; fi
+          N=$(jetzt)
+          if [ "$N" -gt "$ZU" ]; then echo "Park hat zu, Ende für heute"; exit 0; fi
+          if [ "$N" -lt "$AUF" ]; then
+            W=$(( AUF - N ))
+            if [ "$W" -gt 9000 ]; then echo "Noch $(( W / 60 )) min bis zum Start, Ende. Der Zeitplan versucht es später wieder."; exit 0; fi
+            echo "$(uhr) warte $(( W / 60 )) min bis 75 min vor Parköffnung"; warte "$W"
+          fi
+          while :; do
+            T0=$(jetzt)
+            holen || echo "$(uhr) Abruf fehlgeschlagen, nächster Versuch in 5 min"
+            fenster || true
+            N=$(jetzt)
+            if [ "$N" -gt "$ZU" ]; then echo "$(uhr) Park hat zu, Ende für heute"; exit 0; fi
+            if [ $(( N - START )) -gt "$MAXLAUF" ]; then
+              if gh workflow run park.yml -R "$REPO" --ref main -f von="$RUN_ID"; then echo "$(uhr) Nachfolger gestartet"; else echo "$(uhr) Nachfolger nicht gestartet, der Zeitplan übernimmt"; fi
+              exit 0
+            fi
+            S=$(( TAKT - ( $(jetzt) - T0 ) ))
+            if [ "$S" -gt 5 ]; then warte "$S"; fi
+          done
