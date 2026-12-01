@@ -1,0 +1,50 @@
+name: Park-Daten
+
+on:
+  schedule:
+    - cron: '*/5 5-21 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: park
+  cancel-in-progress: false
+
+jobs:
+  holen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Daten holen
+        run: |
+          set -euo pipefail
+          B=https://api.themeparks.wiki/v1/entity/639738d3-9574-4f60-ab5b-4c392901320b
+          curl -fsS --retry 3 --retry-delay 8 --max-time 30 "$B/schedule" -o s.json
+          curl -fsS --retry 3 --retry-delay 8 --max-time 30 "$B/live" -o l.json
+          jq -c -n --slurpfile s s.json --slurpfile l l.json '{
+            at: (now | todate),
+            quelle: "themeparks.wiki",
+            schedule: [$s[0].schedule[] | {date, type, openingTime, closingTime}],
+            liveData: [$l[0].liveData[] | select(.entityType == "ATTRACTION")
+              | {name, entityType, status, queue: {STANDBY: {waitTime: (.queue.STANDBY.waitTime // null)}}, lastUpdated}]
+          }' > park.json
+          test "$(jq '.schedule | length' park.json)" -gt 0
+          test "$(jq '.liveData | length' park.json)" -gt 0
+
+      - name: Datei ablegen
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir out && cp park.json out/ && cd out
+          git init -q -b data
+          git config user.name "park-bot"
+          git config user.email "park-bot@users.noreply.github.com"
+          git add park.json
+          git commit -q -m "Park-Daten $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:${TOKEN}@github.com/${REPO}.git" data
