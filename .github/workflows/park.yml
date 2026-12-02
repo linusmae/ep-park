@@ -19,20 +19,22 @@ permissions:
 jobs:
   kette:
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 350
     steps:
-      - name: Daten holen, solange der Park offen ist
+      - name: Daten holen, Tag und Nacht
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           VON: ${{ inputs.von }}
+          ANLASS: ${{ github.event_name }}
         run: |
           set -uo pipefail
           B=https://api.themeparks.wiki/v1/entity/639738d3-9574-4f60-ab5b-4c392901320b
           MAXLAUF=18900   # nach 5 h 15 min übernimmt der Nachfolger (GitHub beendet Läufe nach 6 h)
-          TAKT=300        # alle 5 Minuten neue Daten
-          VORLAUF=4500    # Kette beginnt 75 min vor Parköffnung
+          TAKT=300        # Park offen: alle 5 Minuten
+          RUHE=3600       # Park zu: einmal pro Stunde
+          VORLAUF=4500    # der 5-Minuten-Takt beginnt 75 min vor Parköffnung
           NACHLAUF=1200   # und endet 20 min nach Parkschluss
           jetzt() { date +%s; }
           heute() { TZ=Europe/Berlin date +%F; }
@@ -59,7 +61,7 @@ jobs:
             ablegen || return 1
             echo "$(uhr) abgelegt"
           }
-          fenster() {   # AUF und ZU aus den Öffnungszeiten von heute; Fehler = heute geschlossen
+          fenster() {   # AUF und ZU aus den Öffnungszeiten von heute; Fehler = heute geschlossen oder noch keine Daten
             local d o c
             d=$(heute)
             o=$(jq -r --arg d "$d" '[.schedule[] | select(.date == $d and .type == "OPERATING")][0].openingTime // empty' s.json 2>/dev/null)
@@ -67,32 +69,36 @@ jobs:
             [ -n "$o" ] && [ -n "$c" ] || return 1
             AUF=$(( $(date -d "$o" +%s) - VORLAUF )); ZU=$(( $(date -d "$c" +%s) + NACHLAUF ))
           }
+          andere() {    # Nummern anderer laufender Läufe dieser Kette (ohne mich und ohne meinen Vorgänger)
+            gh run list -R "$REPO" --workflow park.yml --limit 30 --json databaseId,status 2>/dev/null \
+              | jq -r --arg ich "$RUN_ID" --arg von "${VON:-}" '.[] | select((.status == "in_progress" or .status == "queued") and (.databaseId | tostring) != $ich and (.databaseId | tostring) != $von) | .databaseId' 2>/dev/null || true
+          }
           # --- Ablauf ---
           START=$(jetzt)
-          # Läuft schon eine Kette? Dann ist nichts zu tun (der Vorgänger, der uns gestartet hat, zählt nicht).
-          ANDERE=$(gh run list -R "$REPO" --workflow park.yml --limit 30 --json databaseId,status 2>/dev/null \
-            | jq --arg ich "$RUN_ID" --arg von "${VON:-}" '[.[] | select((.status == "in_progress" or .status == "queued") and (.databaseId | tostring) != $ich and (.databaseId | tostring) != $von)] | length' 2>/dev/null || echo 0)
-          if [ "${ANDERE:-0}" -gt 0 ]; then echo "Kette läuft schon, nichts zu tun"; exit 0; fi
-
-          holen || echo "$(uhr) erster Abruf fehlgeschlagen"
-          if ! fenster; then echo "Heute keine Öffnungszeiten, Ende. Der Zeitplan versucht es später wieder."; exit 0; fi
-          N=$(jetzt)
-          if [ "$N" -gt "$ZU" ]; then echo "Park hat zu, Ende für heute"; exit 0; fi
-          if [ "$N" -lt "$AUF" ]; then
-            W=$(( AUF - N ))
-            if [ "$W" -gt 9000 ]; then echo "Noch $(( W / 60 )) min bis zum Start, Ende. Der Zeitplan versucht es später wieder."; exit 0; fi
-            echo "$(uhr) warte $(( W / 60 )) min bis 75 min vor Parköffnung"; warte "$W"
+          LAEUFT=$(andere)
+          if [ -n "$LAEUFT" ]; then
+            if [ "$ANLASS" = "push" ]; then          # neue Fassung der Datei: die alte Kette ablösen
+              for id in $LAEUFT; do gh run cancel "$id" -R "$REPO" >/dev/null 2>&1 && echo "alten Lauf $id beendet"; done
+            else
+              echo "Kette läuft schon, nichts zu tun"; exit 0
+            fi
           fi
           while :; do
             T0=$(jetzt)
-            holen || echo "$(uhr) Abruf fehlgeschlagen, nächster Versuch in 5 min"
-            fenster || true
-            N=$(jetzt)
-            if [ "$N" -gt "$ZU" ]; then echo "$(uhr) Park hat zu, Ende für heute"; exit 0; fi
-            if [ $(( N - START )) -gt "$MAXLAUF" ]; then
-              if gh workflow run park.yml -R "$REPO" --ref main -f von="$RUN_ID"; then echo "$(uhr) Nachfolger gestartet"; else echo "$(uhr) Nachfolger nicht gestartet, der Zeitplan übernimmt"; fi
-              exit 0
+            holen || echo "$(uhr) Abruf fehlgeschlagen, nächster Versuch folgt"
+            N=$(jetzt); PAUSE=$RUHE
+            if fenster; then
+              if [ "$N" -ge "$AUF" ] && [ "$N" -le "$ZU" ]; then PAUSE=$TAKT
+              elif [ "$N" -lt "$AUF" ] && [ $(( AUF - N )) -lt "$RUHE" ]; then PAUSE=$(( AUF - N ))   # pünktlich zum Start aufwachen
+              fi
             fi
-            S=$(( TAKT - ( $(jetzt) - T0 ) ))
+            REST=$(( MAXLAUF - ( N - START ) ))
+            if [ "$REST" -le 0 ]; then
+              if gh workflow run park.yml -R "$REPO" --ref main -f von="$RUN_ID"; then echo "$(uhr) Nachfolger gestartet"; exit 0; fi
+              echo "$(uhr) Nachfolger nicht gestartet, neuer Versuch in 5 min"
+              MAXLAUF=$(( MAXLAUF + 300 )); PAUSE=300; REST=300
+            fi
+            S=$(( PAUSE - ( $(jetzt) - T0 ) ))
+            if [ "$S" -gt "$REST" ]; then S=$REST; fi
             if [ "$S" -gt 5 ]; then warte "$S"; fi
           done
